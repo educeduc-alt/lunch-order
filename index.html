@@ -2420,7 +2420,8 @@ function renderAdmin(){
   </div>`;
 
   // 點餐紀錄
-  html+=`${duplicateNameFlags.size?`<div style="background:var(--aml);border:1.5px solid #fbbf24;border-radius:var(--rmd);padding:9px 12px;margin-bottom:10px;color:#92400e;font-size:.76rem;font-weight:700">發現 ${duplicateNameFlags.size} 筆相同或相似姓名，已在下方標示。</div>`:''}<div class="panel"><div class="panel-head"><div class="panel-title">📋 點餐紀錄</div><span style="font-size:.68rem;color:var(--sll)">個人分餐確認</span>
+  const sameNameGroups=getSameNameOrderGroups(ev.id);
+  html+=`${duplicateNameFlags.size?`<div style="background:var(--aml);border:1.5px solid #fbbf24;border-radius:var(--rmd);padding:9px 12px;margin-bottom:10px;color:#92400e;font-size:.76rem;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="flex:1;min-width:180px">發現 ${duplicateNameFlags.size} 筆相同或相似姓名，已在下方標示。${sameNameGroups.length?`其中 ${sameNameGroups.length} 位是同一個名字分開送出，可以合併成一筆。`:''}</span>${sameNameGroups.length?`<button class="btn btn-sm btn-or" onclick="mergeSameNameOrders('${ev.id}')">🔗 全部同名合併</button>`:''}</div>`:''}<div class="panel"><div class="panel-head"><div class="panel-title">📋 點餐紀錄</div><span style="font-size:.68rem;color:var(--sll)">個人分餐確認</span>
     <button class="btn btn-rd btn-sm" onclick="if(confirm('確定清空所有訂單？'))clearOrders()">清空</button>
   </div><div style="overflow-x:auto"><table class="atbl">
     <thead><tr><th class="check-col">分餐確認</th><th>日期／時間</th><th>姓名</th><th>品項</th><th>合計／缺額</th><th></th></tr></thead><tbody>`;
@@ -2432,7 +2433,7 @@ function renderAdmin(){
     const flagLabel=nameFlags.some(flag=>flag.kind==='exact')?'相同姓名':'相似姓名：'+[...new Set(nameFlags.map(flag=>flag.name))].join('、');
     const checkKey='order__'+o.id;
     const checked=isChecklistChecked(checkKey);
-    html+=`<tr class="${checked?'is-checked':''}"${nameFlags.length&&!checked?' style="background:#fffbeb"':''}><td class="check-col"><input type="checkbox" class="check-input" aria-label="${esc(o.user_name)} 已完成個人分餐" data-check-key="${esc(checkKey)}" onchange="toggleChecklist(this)"${checked?' checked':''}></td><td style="white-space:nowrap"><div style="font-weight:700">${fmtOrderDate(o.created_at)}</div><div style="font-size:.72rem;color:var(--sll)">${fmtTime(o.created_at)}</div></td><td><strong>${esc(o.user_name)}</strong>${nameFlags.length?`<div style="margin-top:3px;color:#b45309;font-size:.64rem;font-weight:800">${esc(flagLabel)}</div>`:''}</td><td style="font-size:.75rem">${renderOrderItemsCell(o.order_items||[])}</td><td style="font-weight:700;color:var(--or)">${o.total>0?'$'+o.total:'—'}${shortfall.total?`<div style="margin-top:4px;color:var(--rd);line-height:1.45">${shortfall.lines.map(line=>`<strong>缺額 $${line.amount}</strong><br><span style="font-size:.62rem">${esc(line.category)}／${esc(line.restaurant)}</span>`).join('<br>')}</div>`:''}</td>
+    html+=`<tr class="${checked?'is-checked':''}"${nameFlags.length&&!checked?' style="background:#fffbeb"':''}><td class="check-col"><input type="checkbox" class="check-input" aria-label="${esc(o.user_name)} 已完成個人分餐" data-check-key="${esc(checkKey)}" onchange="toggleChecklist(this)"${checked?' checked':''}></td><td style="white-space:nowrap"><div style="font-weight:700">${fmtOrderDate(o.created_at)}</div><div style="font-size:.72rem;color:var(--sll)">${fmtTime(o.created_at)}</div></td><td><strong>${esc(o.user_name)}</strong>${nameFlags.length?`<div style="margin-top:3px;color:#b45309;font-size:.64rem;font-weight:800">${esc(flagLabel)}</div>`:''}${nameFlags.some(flag=>flag.kind==='exact')?`<button class="btn btn-sm btn-out" style="margin-top:4px;font-size:.64rem;padding:3px 7px" onclick="mergeSameNameOrders('${ev.id}','${esc(o.user_name).replace(/'/g,"\\'")}')">🔗 合併同名</button>`:''}</td><td style="font-size:.75rem">${renderOrderItemsCell(o.order_items||[])}</td><td style="font-weight:700;color:var(--or)">${o.total>0?'$'+o.total:'—'}${shortfall.total?`<div style="margin-top:4px;color:var(--rd);line-height:1.45">${shortfall.lines.map(line=>`<strong>缺額 $${line.amount}</strong><br><span style="font-size:.62rem">${esc(line.category)}／${esc(line.restaurant)}</span>`).join('<br>')}</div>`:''}</td>
       <td><button class="btn btn-rd btn-sm" onclick="if(confirm('刪除？'))delOrder('${o.id}','${ev.id}')">刪</button></td></tr>`;
   });
   html+='</tbody></table></div></div>';
@@ -3164,6 +3165,69 @@ function clearPending(){
   toast('已清除解析資料','ok');
   render();
 }
+/* ── 合併同名點餐 ──
+   同一個人分好幾次送出（例如多天活動每天各送一次），可以合成一筆：
+   新增一筆包含所有品項的點餐、再刪掉原本那幾筆。只合併「姓名完全相同」的。 */
+function getSameNameOrderGroups(eid){
+  const groups=new Map();
+  (S.orders[eid]||[]).forEach(order=>{
+    const key=normalizePersonName(order.user_name);
+    if(!key) return;
+    if(!groups.has(key)) groups.set(key,[]);
+    groups.get(key).push(order);
+  });
+  return [...groups.values()].filter(list=>list.length>1);
+}
+async function mergeOrderGroup(eid,orders){
+  const sorted=[...orders].sort((a,b)=>String(a.created_at||'').localeCompare(String(b.created_at||'')));
+  const first=sorted[0];
+  const order={
+    menu_id:eid,user_name:first.user_name,class_name:first.class_name||S.myClass||'同仁',
+    note:[...new Set(sorted.map(o=>String(o.note||'').trim()).filter(Boolean))].join('／'),
+    total:sorted.reduce((sum,o)=>sum+(Number(o.total)||0),0),
+    created_at:first.created_at
+  };
+  const items=sorted.flatMap(o=>(o.order_items||[]).map(oi=>({
+    item_id:oi.item_id,item_name:oi.item_name,item_emoji:oi.item_emoji||'',quantity:oi.quantity,
+    unit_price:oi.unit_price,specs_str:oi.specs_str||'',note:oi.note||''
+  })));
+  if(DEMO){
+    S.orders[eid]=(S.orders[eid]||[]).filter(o=>!sorted.includes(o));
+    S.orders[eid].unshift({id:'m'+Date.now(),...order,order_items:items});
+    return;
+  }
+  const{data:created,error}=await sb.from('orders').insert(order).select().single();
+  if(error) throw error;
+  const{error:itemError}=await sb.from('order_items').insert(items.map(it=>({...it,order_id:created.id})));
+  if(itemError){
+    await sb.from('orders').delete().eq('id',created.id); // 品項寫入失敗：把新的那筆收回，原本的不動
+    throw itemError;
+  }
+  for(const old of sorted){
+    await sb.from('order_items').delete().eq('order_id',old.id);
+    await sb.from('orders').delete().eq('id',old.id);
+  }
+}
+async function mergeSameNameOrders(eid,name){
+  const key=name?normalizePersonName(name):'';
+  const groups=getSameNameOrderGroups(eid).filter(list=>!key||normalizePersonName(list[0].user_name)===key);
+  if(!groups.length){toast('沒有可以合併的同名點餐','warn');return;}
+  const count=groups.reduce((sum,list)=>sum+list.length,0);
+  const message=key
+    ?`把「${groups[0][0].user_name}」的 ${count} 筆點餐合併成 1 筆？\n品項、金額、備註都會保留，合併後原本那幾筆會刪除。`
+    :`把 ${groups.length} 位同名同學的 ${count} 筆點餐，各自合併成 1 筆？\n品項、金額、備註都會保留，合併後原本那幾筆會刪除。`;
+  if(!confirm(message)) return;
+  try{
+    for(const list of groups) await mergeOrderGroup(eid,list);
+    if(!DEMO) await loadEventDetail(eid);
+    toast(`已合併 ${groups.length} 位的點餐`,'ok');
+  }catch(error){
+    toast('合併失敗：'+(error?.message||error),'err');
+    if(!DEMO) await loadEventDetail(eid);
+  }
+  render();
+}
+
 async function delOrder(id,eid){
   const{error}=await dbDeleteOrder(id,eid);
   if(error){toast('刪除失敗','err');return;}
