@@ -1736,7 +1736,10 @@ function getSugarIceOptions(item){
   const clean=opts=>(opts||[]).map(o=>String(o).trim()).filter(Boolean);
   const sugar=clean(specs.find(sp=>isSugarSpec(sp.cat))?.opts);
   const ice=clean(specs.find(sp=>isIceSpec(sp.cat))?.opts);
-  return {sugar:sugar.length?sugar:DEFAULT_SUGAR_OPTS,ice:ice.length?ice:DEFAULT_ICE_OPTS};
+  const fixed=getFixedSugarIce(item);
+  let iceOpts=ice.length?ice:DEFAULT_ICE_OPTS;
+  if(isColdOnlyDrink(item)) iceOpts=iceOpts.filter(o=>!/熱|溫/.test(o));
+  return {sugar:fixed.sugar?[]:(sugar.length?sugar:DEFAULT_SUGAR_OPTS),ice:fixed.ice?[]:iceOpts};
 }
 function getSugarIceText(){
   if(S.specNoSugarIce) return '不選擇糖冰';
@@ -1844,8 +1847,19 @@ function createInitialSpecSelection(item){
 }
 // 不需要填甜度冰塊的店家（例如麥當勞的飲料沒有糖冰可選）
 const NO_SUGAR_ICE_STORES=/麥當勞|mcdonald/i;
+// 菜單標示「甜度冰量固定」的飲料（冰沙、甜品）不用選；只固定甜度的只選冰塊
+function getFixedSugarIce(item){
+  const text=String(item?.description||'')+' '+String(item?.name||'');
+  const both=/甜度冰量固定|甜度冰塊固定|糖冰固定|冰沙/.test(text);
+  return {sugar:both||/甜度固定|固定甜度|已含甜度/.test(text),ice:both||/冰量固定|冰塊固定/.test(text)};
+}
 function needsSugarIce(item){
-  return item?.category==='飲料'&&!NO_SUGAR_ICE_STORES.test(String(item?.restaurant||''));
+  if(item?.category!=='飲料'||NO_SUGAR_ICE_STORES.test(String(item?.restaurant||''))) return false;
+  const fixed=getFixedSugarIce(item);
+  return !(fixed.sugar&&fixed.ice);
+}
+function isColdOnlyDrink(item){
+  return /限冷飲|只有冷飲|不提供熱飲|不能做熱/.test(String(item?.description||''));
 }
 function isBentoStoreDrink(item){
   if(item?.category!=='飲料') return false;
@@ -1865,7 +1879,10 @@ function getUnpricedAddons(specSel){
 }
 
 function formatSpecSelections(specSel){
-  return Object.entries(specSel||{}).flatMap(([cat,value])=>(Array.isArray(value)?value:[value]).filter(Boolean).map(opt=>
+  return Object.entries(specSel||{}).flatMap(([cat,value])=>(Array.isArray(value)?value:[value]).filter(Boolean)
+    // 「不加料」「不加購」「不加飯」這類沒加東西的選項不寫進紀錄，廚房比較好讀
+    .filter(opt=>!((isAddonSpec(cat)||/加飯|飯量|焗烤|加大/.test(cat))&&isEmptyAddonOption(opt)))
+    .map(opt=>
     // 沒標價的加料在點餐紀錄標示「待補價」，承辦人一看就知道要補收
     isAddonSpec(cat)&&!isEmptyAddonOption(opt)&&!parseOptPrice(opt)?`${opt}（待補價）`:opt
   )).join('/');
@@ -1940,7 +1957,8 @@ function renderSheet(){
       ${list.map(o=>`<button type="button" class="spec-opt${current===o?' on':''}" aria-pressed="${current===o}" onclick="pickSugarIce('${kind}','${esc(o)}')">${esc(o)}</button>`).join('')}
     </div></div>`;
     return (canSkipSugarIce?`<div style="margin:-4px 0 10px"><button type="button" class="spec-opt${S.specNoSugarIce?' on':''}" aria-pressed="${!!S.specNoSugarIce}" onclick="S.specNoSugarIce=!S.specNoSugarIce;if(S.specNoSugarIce){S.specSugar='';S.specIce='';}renderSheet()">不選擇糖冰</button></div>`:'')
-      +(S.specNoSugarIce?'':row('sugar','🍯 甜度',opts.sugar,S.specSugar)+row('ice','🧊 冰塊',opts.ice,S.specIce));
+      +(S.specNoSugarIce?'':(opts.sugar.length?row('sugar','🍯 甜度',opts.sugar,S.specSugar):'<div class="spec-sec" style="font-size:.74rem;color:var(--slm);font-weight:700">🍯 甜度固定，不用選</div>')
+        +(opts.ice.length?row('ice','🧊 冰塊',opts.ice,S.specIce):''));
   })():''}
   <div class="spec-sec"><div class="spec-lbl">備註（選填）</div>
     <textarea class="note-inp" id="specNoteInput" rows="2" placeholder="${isDrink?'例如：珍珠少一點、分開裝':'例如：不要辣、不要蔥、飯少一點'}" oninput="S.specNote=this.value">${esc(S.specNote)}</textarea>
@@ -1957,8 +1975,10 @@ async function confirmSpec(){
   }
   let trimmedNote=String(S.specNote||'').trim();
   if(needsSugarIce(item)){
-    if(!S.specNoSugarIce&&(!S.specSugar||!S.specIce)){
-      const missing=[!S.specSugar?'甜度':'',!S.specIce?'冰塊':''].filter(Boolean).join('和');
+    const sugarIceOpts=getSugarIceOptions(item);
+    const needSugar=sugarIceOpts.sugar.length>0, needIce=sugarIceOpts.ice.length>0;
+    if(!S.specNoSugarIce&&((needSugar&&!S.specSugar)||(needIce&&!S.specIce))){
+      const missing=[needSugar&&!S.specSugar?'甜度':'',needIce&&!S.specIce?'冰塊':''].filter(Boolean).join('和');
       toast(isBentoStoreDrink(item)?`請選擇${missing}，或按「不選擇糖冰」`:`請選擇${missing}`,'warn');
       return;
     }
@@ -4136,7 +4156,8 @@ const MENU_PARSE_PROMPT=`你是菜單資料輸入員。請把圖片中的菜單�
 3-2. 兩個完整、不同的品項共用同一個價格，用「/」隔開（例如「茉莉綠茶/阿薩姆紅茶」「滑蛋 / 溏心蛋」），要拆成各自獨立的品項，價格相同。
 4. 品名旁邊的小字註記（例如「最低微冰」「固定糖量」「綠茶/紅茶」「含脆梅粒」）放進 description，不要放進 name。
 5. 價格看不清楚填 0。忽略優惠活動、營業時間、地址、電話、咖啡因說明等不是品項的文字。
-5-1. 飲料菜單上的「甜度／糖度」「冰塊／冰量／溫度」選項表不要輸出成品項；改把它們照菜單寫法加到每一杯飲料的 specs：{"cat":"甜度","opts":["無糖","微糖","半糖","少糖","全糖"]}、{"cat":"冰塊","opts":["正常冰","少冰","微冰","去冰","溫熱飲"]}。菜單沒有寫甜度冰塊就不用輸出（系統會自動補上預設選項）。某些飲料標示不能做熱的、或固定甜度，照樣輸出同一組選項即可。
+5-1. 飲料菜單上的「甜度／糖度」「冰塊／冰量／溫度」選項表不要輸出成品項；改把它們照菜單寫法加到每一杯飲料的 specs：{"cat":"甜度","opts":["無糖","微糖","半糖","少糖","全糖"]}、{"cat":"冰塊","opts":["正常冰","少冰","微冰","去冰","溫熱飲"]}。菜單沒有寫甜度冰塊就不用輸出（系統會自動補上預設選項）。5-2. 分類標題或品項旁標示「甜度冰量固定」的飲料（冰沙、甜品類常見），description 寫「甜度冰量固定」，不要輸出甜度、冰塊規格；只標「甜度固定」就 description 寫「甜度固定」、不輸出甜度規格，冰塊照常。
+5-3. 飲料旁標示可做冷／熱：只有「冷」沒有「熱」的品項，description 加上「限冷飲」，冰塊選項不要列熱、溫熱；標「冷/熱」的照常列出全部冰塊選項。
 
 【店家與分類】
 6. restaurant 填該品項所屬的店家名稱。同一張圖若出現另一家店的區塊（例如底部其他店的廣告），那些品項的 restaurant 要填那家店的名稱，不要混在一起。
@@ -4144,7 +4165,7 @@ const MENU_PARSE_PROMPT=`你是菜單資料輸入員。請把圖片中的菜單�
 
 【規格 specs】
 8. 規格名稱和選項要照抄菜單的欄位標題。例如欄位寫「主食三擇一：飯、麵、筆管麵」，就輸出 {"cat":"主食三擇一","opts":["飯","麵","筆管麵"]}。不可把其他欄位的加購項目（例如焗烤）放進主食選項。
-9. 飲料有 M／L（中杯／大杯）兩個價格時，price 填較小的價格，specs 加 {"cat":"杯型","opts":["中杯 $30","大杯 $35"]}；只有一個價格就不要加杯型。
+9. 飲料有兩種容量的價格時（M／L、中杯／大杯、L 杯／瓶裝、杯裝／瓶裝、700cc／1000cc 等），price 填較小的價格，specs 加「杯型」規格，選項照菜單的欄位名稱寫並附上價格，例如 {"cat":"杯型","opts":["中杯 $30","大杯 $35"]}、{"cat":"杯型","opts":["L杯 $30","瓶裝 $45"]}。某個容量的價格是「-」、「—」或空白，代表沒有這個容量，不要列這個選項；只剩一種容量就不要加杯型，price 直接填那個價格。欄位標題（例如 L、瓶）通常只寫在分類最上面一次，要套用到同一欄的每一個品項。
 10. 需要另外加錢的選擇性加購（加大、加飯、焗烤、雙倍起司等）各自獨立成一個規格，選項寫成「選項 +$金額」，並加上取消選項，例如 {"cat":"焗烤","opts":["不焗烤","焗烤 +$30"]}、{"cat":"加大","opts":["正常份量","加大 +$10"]}。
 11. 必選的選項（例如主食三擇一、醬汁二擇一）不要加取消選項。
 12. 菜單用區塊標題區分醬汁或口味（例如茄汁紅醬、奶油白醬、咖哩醬、羅勒青醬、韓式泡菜）時，把口味寫在品名前面，格式為「口味－主菜」，例如「茄汁紅醬－鮮菇時蔬」。每個口味區塊的每一道主菜都要輸出，價格以該區塊標示為準。
@@ -4402,8 +4423,13 @@ function ensureDrinkSugarIceSpecs(newItems,existingItems=[]){
     if(bentoStores.has(key)||NO_SUGAR_ICE_STORES.test(it.restaurant||'')) return;
     it.specs=Array.isArray(it.specs)?it.specs:[];
     let added=false;
-    if(!it.specs.some(sp=>isSugarSpec(sp.cat))){it.specs.push(storeSpecs[key]?.sugar?JSON.parse(JSON.stringify(storeSpecs[key].sugar)):{cat:'甜度',opts:[...DEFAULT_SUGAR_OPTS]});added=true;}
-    if(!it.specs.some(sp=>isIceSpec(sp.cat))){it.specs.push(storeSpecs[key]?.ice?JSON.parse(JSON.stringify(storeSpecs[key].ice)):{cat:'冰塊',opts:[...DEFAULT_ICE_OPTS]});added=true;}
+    const fixed=getFixedSugarIce(it);
+    if(fixed.sugar) it.specs=it.specs.filter(sp=>!isSugarSpec(sp.cat));
+    if(fixed.ice) it.specs=it.specs.filter(sp=>!isIceSpec(sp.cat));
+    if(!fixed.sugar&&!it.specs.some(sp=>isSugarSpec(sp.cat))){it.specs.push(storeSpecs[key]?.sugar?JSON.parse(JSON.stringify(storeSpecs[key].sugar)):{cat:'甜度',opts:[...DEFAULT_SUGAR_OPTS]});added=true;}
+    if(!fixed.ice&&!it.specs.some(sp=>isIceSpec(sp.cat))){it.specs.push(storeSpecs[key]?.ice?JSON.parse(JSON.stringify(storeSpecs[key].ice)):{cat:'冰塊',opts:[...DEFAULT_ICE_OPTS]});added=true;}
+    // 限冷飲：冰塊選項拿掉熱、溫
+    if(isColdOnlyDrink(it)) it.specs.forEach(sp=>{if(isIceSpec(sp.cat)) sp.opts=(sp.opts||[]).filter(o=>!/熱|溫/.test(o));});
     if(added||it.specs.some(sp=>isSugarIceSpec(sp.cat))) count++;
   });
   return count;
