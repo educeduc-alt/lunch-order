@@ -248,6 +248,13 @@ body:has(#subBar:not([style*="display: none"])) .developer-card{bottom:82px}
 
 
 
+.merge-panel{border-color:#a5b4fc;background:#f8faff}
+.merge-picks{display:flex;flex-direction:column;gap:5px;max-height:260px;overflow:auto}
+.merge-pick{display:flex;align-items:center;gap:8px;background:#fff;border:1.5px solid var(--bo);border-radius:var(--rmd);padding:7px 10px;cursor:pointer;font-size:.78rem}
+.merge-pick.on{border-color:var(--in);background:var(--inl)}
+.merge-pick input{width:16px;height:16px;accent-color:var(--in);flex:0 0 auto}
+.merge-pick span{display:flex;flex-direction:column;min-width:0}
+.merge-pick em{font-style:normal;font-size:.68rem;color:var(--slm);font-weight:700}
 .multi-day-box{margin-bottom:10px;border:1.5px dashed var(--bo);border-radius:var(--rmd);padding:8px 10px}
 .multi-day-box.on{border-color:#a5b4fc;background:#f8faff}
 .multi-day-toggle{display:flex;align-items:center;gap:7px;font-size:.78rem;font-weight:800;color:var(--slm);cursor:pointer}
@@ -813,6 +820,7 @@ function switchEditingEvent(eid){
   guardMenuWork(()=>{S.events.forEach(e=>{delete e._subsidyDraft;delete e._daysDraft;});S.menuDraft=null;S.adminEid=eid;S.parseDayId='';resetMenuEditorState();render();});
 }
 function switchAdminEvent(eid){
+  S.mergeIds=null;
   guardMenuWork(()=>{S.adminEid=eid;S.loadedHistoryKeys=[];render();});
 }
 // 重新整理、關閉分頁：只能使用瀏覽器內建的確認視窗
@@ -950,6 +958,7 @@ function startEditEvent(eid){
 }
 function startViewOrders(eid){
   S.adminView='current';
+  S.mergeIds=null;
   S.adminEid=eid;
   goTab('admin');
 }
@@ -2278,6 +2287,7 @@ function setAllActivityGroups(open){
 function setAdminView(view){
   S.adminView=view==='history'?'history':'current';
   S.adminTeacherFilter='all';
+  S.mergeIds=null;
   const candidates=S.events.filter(event=>S.adminView==='history'?isEventClosed(event):!isEventClosed(event))
     .sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))); // 預設選最近的場次
   if(!candidates.some(event=>event.id===S.adminEid)) S.adminEid=candidates[0]?.id||null;
@@ -2369,6 +2379,7 @@ function renderAdmin(){
     html+='<div class="empty"><span class="ei">⏳</span><p>載入這個場次的點餐紀錄中…</p></div>';
     return html;
   }
+  if(S.mergeIds?.length) return html+renderMergeView();
 
   if(!isEventClosed(ev)&&isEventExpired(ev)){
     html+=`<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:var(--aml);border:1.5px solid #fbbf24;border-radius:var(--rmd);padding:10px 12px;margin-bottom:13px;color:#92400e">
@@ -2404,6 +2415,7 @@ function renderAdmin(){
   </div>
   <div class="exp-row" style="margin-top:4px;display:flex;gap:8px;flex-wrap:wrap">
     <button class="exp-btn" onclick="exportExcel()">📥 匯出 Excel（A4 列印）</button>
+    <button class="btn btn-out" onclick="openMergeView('${ev.id}')" title="不同天、各自用不同點餐表單的場次，合在一起統計">🔗 合併其他場次統計</button>
     ${isEventClosed(ev)?'':`<button class="btn btn-save-event" onclick="archiveEvent('${ev.id}')">📦 場次封存</button>`}
   </div>`;
 
@@ -4835,6 +4847,130 @@ function renderAdminOrderSummary(data){
     </div></div>
   </div>`;
 }
+/* ══ 合併多個場次統計 ══
+   同一個活動分好幾天、每天各開一個點餐表單時，後台可以勾選要合併的場次：
+   同一個人在不同場次的餐點合成一列，金額、缺額、份數一起加總，也能匯出成一份 Excel。
+   （只是合起來看，不會改動任何場次的資料） */
+// 合併的場次都是同一個活動時，只用日期區分（日期重複才加標題）
+function getMergeEventLabel(ev,events=getMergeEvents()){
+  const date=ev?.date?fmtDayShortDate(ev.date):'';
+  const sameActivity=new Set(events.map(item=>getActivityGroupKey(getActivityBaseName(item.title)))).size<=1;
+  const dateUnique=events.filter(item=>item.date===ev?.date).length<=1;
+  if(sameActivity&&date&&dateUnique) return date;
+  return [date,sameActivity?ev?.title:getActivityBaseName(ev?.title||'')].filter(Boolean).join(' ');
+}
+function buildExportDataFor(eid){
+  const previous=S.adminEid;
+  S.adminEid=eid;
+  try{return buildOrderExportData();}finally{S.adminEid=previous;}
+}
+function getMergeEvents(){
+  return (S.mergeIds||[]).map(id=>S.events.find(ev=>ev.id===id)).filter(Boolean)
+    .sort((a,b)=>String(a.date||'').localeCompare(String(b.date||''))||String(a.created_at||'').localeCompare(String(b.created_at||'')));
+}
+function buildMergedExportData(){
+  const events=getMergeEvents();
+  const persons=new Map();
+  const grand={meal:0,drink:0,total:0,shortfall:0,portions:0,mealPortions:0,drinkPortions:0};
+  const peopleSets={all:new Set(),meal:new Set(),drink:new Set()};
+  const mealSummaryRows=[],drinkSummaryRows=[];
+  const perEvent=[];
+  events.forEach(ev=>{
+    const data=buildExportDataFor(ev.id);
+    const label=getMergeEventLabel(ev,events);
+    perEvent.push({ev,label,count:data.printRows.length,total:data.grand.total,shortfall:data.grand.shortfall,portions:data.grand.portions});
+    data.printRows.forEach(row=>{
+      const name=String(row[1]||'').trim();
+      const key=normalizePersonName(name)||name;
+      if(!persons.has(key)) persons.set(key,{name,meals:[],meal:0,drink:0,total:0,shortfall:[],notes:[]});
+      const person=persons.get(key);
+      person.meals.push(`【${label}】\n${row[2]}`);
+      person.meal+=Number(row[3])||0;person.drink+=Number(row[4])||0;person.total+=Number(row[5])||0;
+      if(row[6]) person.shortfall.push(`【${label}】${row[6]}`);
+      if(row[7]) person.notes.push(`【${label}】${row[7]}`);
+      peopleSets.all.add(key);
+    });
+    Object.keys(grand).forEach(k=>{grand[k]+=Number(data.grand[k])||0;});
+    const addRows=(rows,target,set)=>rows.forEach(row=>{
+      target.push([`【${label}】${row[0]}`,row[1],row[2],row[3]]);
+      String(row[2]||'').split('、').map(n=>n.trim()).filter(Boolean).forEach(n=>set.add(normalizePersonName(n)||n));
+    });
+    addRows(data.mealSummaryRows,mealSummaryRows,peopleSets.meal);
+    addRows(data.drinkSummaryRows,drinkSummaryRows,peopleSets.drink);
+  });
+  const printRows=sortBySimilarPersonName([...persons.values()],person=>person.name).map(person=>[
+    '☐',person.name,person.meals.join('\n'),person.meal,person.drink,person.total,person.shortfall.join('\n'),person.notes.join('\n')
+  ]);
+  grand.people=persons.size;grand.mealPeople=peopleSets.meal.size;grand.drinkPeople=peopleSets.drink.size;
+  const dates=events.map(ev=>ev.date).filter(Boolean).sort();
+  const ev={
+    title:`合併：${[...new Set(events.map(ev=>getActivityBaseName(ev.title)))].join('＋')}`,
+    _mergeInfo:`合併 ${events.length} 個場次：${perEvent.map(x=>x.label).join('、')}`,
+    date:dates[0]||''
+  };
+  return {ev,perEvent,printHeader:['分餐確認','點餐姓名','餐點內容（各場次）','便當＋點心金額','飲料金額','合計','缺額','訂單備註'],
+    printRows,printTotalRow:['','總計（'+persons.size+' 人，共 '+grand.portions+' 份）','',grand.meal,grand.drink,grand.total,grand.shortfall?'缺額合計 $'+grand.shortfall:'',''],
+    grand,mealSummaryRows,drinkSummaryRows};
+}
+async function openMergeView(eid){
+  // 預設勾選：目前場次＋同一個活動（標題去掉日期後相同）的其他場次
+  const base=S.events.find(ev=>ev.id===eid);
+  const key=getActivityGroupKey(getActivityBaseName(base?.title));
+  S.mergeIds=S.events.filter(ev=>ev.id===eid||getActivityGroupKey(getActivityBaseName(ev.title))===key).map(ev=>ev.id);
+  S.mergeShowAll=false;
+  await loadMergeData();
+}
+async function loadMergeData(){
+  const ids=S.mergeIds||[];
+  render();
+  try{await Promise.all([ensureEventDetails(ids),loadEventImages(ids)]);}
+  catch(error){toast('場次資料載入失敗：'+error.message,'err');}
+  render();
+}
+function toggleMergeEvent(eid){
+  const set=new Set(S.mergeIds||[]);
+  if(set.has(eid)) set.delete(eid); else set.add(eid);
+  if(!set.size){toast('至少要留一個場次','warn');return;}
+  S.mergeIds=[...set];
+  loadMergeData();
+}
+function closeMergeView(){S.mergeIds=null;render();}
+function renderMergeView(){
+  const ready=(S.mergeIds||[]).every(id=>isEventDetailLoaded(id));
+  const selected=new Set(S.mergeIds||[]);
+  const baseKey=getActivityGroupKey(getActivityBaseName(S.events.find(ev=>ev.id===S.adminEid)?.title));
+  const candidates=[...S.events].sort((a,b)=>String(b.date||'').localeCompare(String(a.date||'')))
+    .filter(ev=>S.mergeShowAll||selected.has(ev.id)||getActivityGroupKey(getActivityBaseName(ev.title))===baseKey);
+  let html=`<div class="panel merge-panel">
+    <div class="panel-head"><div class="panel-title">🔗 合併多個場次統計</div>
+      <button class="btn btn-out btn-sm" onclick="closeMergeView()">✕ 回到單一場次</button></div>
+    <div style="font-size:.72rem;color:var(--slm);margin-bottom:8px">不同天、各自用不同點餐表單的場次，勾選後合在一起統計。只是合起來看，不會改動各場次的資料。</div>
+    <div class="merge-picks">
+      ${candidates.map(ev=>`<label class="merge-pick${selected.has(ev.id)?' on':''}"><input type="checkbox"${selected.has(ev.id)?' checked':''} onchange="toggleMergeEvent('${ev.id}')">
+        <span><strong>${esc(ev.title||'未命名場次')}</strong><em>${esc(fmtEventDate(ev.date)||'')}${isEventClosed(ev)?'・已封存':''}</em></span></label>`).join('')}
+    </div>
+    ${S.mergeShowAll?'':`<button class="btn btn-out btn-sm" style="margin-top:6px" onclick="S.mergeShowAll=true;render()">顯示所有場次（含其他活動）</button>`}
+  </div>`;
+  if(!ready) return html+'<div class="empty"><span class="ei">⏳</span><p>載入場次資料中…</p></div>';
+  const data=buildMergedExportData();
+  html+=`<div class="stat-grid" style="margin-top:4px">
+    <div class="stat-box"><div class="stat-n" style="color:var(--or)">${data.grand.people}</div><div class="stat-l">總人數（同名合併）</div></div>
+    <div class="stat-box"><div class="stat-n" style="color:var(--gr)">${data.grand.portions}</div><div class="stat-l">總份數</div></div>
+    <div class="stat-box"><div class="stat-n" style="color:var(--am)">$${data.grand.total}</div><div class="stat-l">總金額${data.grand.shortfall?`（缺額 $${data.grand.shortfall}）`:''}</div></div>
+  </div>
+  <div class="panel"><div class="panel-head"><div class="panel-title">📅 各場次小計</div></div>
+    <div style="overflow-x:auto"><table class="atbl"><thead><tr><th>場次</th><th>人數</th><th>份數</th><th>金額</th><th>缺額</th></tr></thead><tbody>
+    ${data.perEvent.map(x=>`<tr><td><strong>${esc(x.label)}</strong><div style="font-size:.66rem;color:var(--sll)">${esc(x.ev.title||'')}</div></td><td>${x.count}</td><td>${x.portions}</td><td>$${x.total}</td><td style="color:var(--rd)">${x.shortfall?'$'+x.shortfall:'—'}</td></tr>`).join('')}
+    </tbody></table></div></div>
+  <div class="exp-row" style="margin:4px 0 12px"><button class="exp-btn" onclick="exportExcel(buildMergedExportData())">📥 匯出合併 Excel（A4 列印）</button></div>
+  <div class="panel"><div class="panel-head"><div class="panel-title">👥 每個人合計</div><span style="font-size:.68rem;color:var(--sll)">同名的人合成一列</span></div>
+    <div style="overflow-x:auto"><table class="atbl"><thead><tr><th>姓名</th><th>各場次餐點</th><th>合計／缺額</th></tr></thead><tbody>
+    ${data.printRows.length?data.printRows.map(row=>`<tr><td><strong>${esc(row[1])}</strong></td><td style="font-size:.74rem;white-space:pre-line">${esc(row[2])}</td><td style="font-weight:700;color:var(--or)">$${row[5]}${row[6]?`<div style="color:var(--rd);font-size:.68rem;white-space:pre-line;margin-top:3px">${esc(row[6])}</div>`:''}</td></tr>`).join(''):'<tr><td colspan="3" style="text-align:center;color:var(--sll);padding:20px">尚無紀錄</td></tr>'}
+    </tbody></table></div></div>`;
+  html+=renderAdminOrderSummary(data);
+  return html;
+}
+
 /* ── 匯出 Excel：A4 直式、粗框線，打開就能直接列印 ──
    CSV 是純文字，存不了框線和紙張大小，所以改用 ExcelJS 產生 .xlsx。 */
 async function loadExcelJS(){
@@ -4863,9 +4999,9 @@ function estimateExcelLines(text,widthChars){
     return sum+Math.max(1,Math.ceil(w/Math.max(1,widthChars-1)));
   },0);
 }
-async function exportExcel(){
-  try{await loadEventImages([S.adminEid]);}catch(e){} // 補助設定存在 img_url，算缺額前要先載入
-  const data=buildOrderExportData();
+async function exportExcel(mergedData){
+  if(!mergedData){try{await loadEventImages([S.adminEid]);}catch(e){}} // 補助設定存在 img_url，算缺額前要先載入
+  const data=mergedData||buildOrderExportData();
   if(!data.printRows.length){toast('沒有資料','warn');return;}
   let ExcelJS;
   try{ExcelJS=await loadExcelJS();}
@@ -4940,7 +5076,7 @@ async function exportExcel(){
     style(ws.getCell(r,1),{bold:true,size:16,align:'center'});
     ws.getRow(r).height=30;r++;
     ws.mergeCells(r,1,r,N);
-    ws.getCell(r,1).value=[isMultiDayEvent(ev)?`日期：${getEventDays(ev).map(day=>day.label+(day.date?' '+fmtDayShortDate(day.date):'')).join('、')}`:(ev?.date&&`日期：${fmtEventDate(ev.date)}`),ev?.organizer&&`管理老師：${ev.organizer}`,`匯出時間：${new Date().toLocaleString('zh-TW',{hour12:false})}`].filter(Boolean).join('　　');
+    ws.getCell(r,1).value=ev?._mergeInfo?[ev._mergeInfo,`匯出時間：${new Date().toLocaleString('zh-TW',{hour12:false})}`].join('　　'):[isMultiDayEvent(ev)?`日期：${getEventDays(ev).map(day=>day.label+(day.date?' '+fmtDayShortDate(day.date):'')).join('、')}`:(ev?.date&&`日期：${fmtEventDate(ev.date)}`),ev?.organizer&&`管理老師：${ev.organizer}`,`匯出時間：${new Date().toLocaleString('zh-TW',{hour12:false})}`].filter(Boolean).join('　　');
     style(ws.getCell(r,1),{align:'center'});
     ws.getRow(r).height=20;r+=2;
   };
@@ -5001,7 +5137,7 @@ async function exportExcel(){
   const buffer=await wb.xlsx.writeBuffer();
   const a=document.createElement('a');
   a.href=URL.createObjectURL(new Blob([buffer],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
-  a.download=`點餐紀錄_${(ev?.title||'').replace(/[\\/:*?"<>|]/g,'')}_${new Date().toLocaleDateString('zh-TW').replace(/\//g,'-')}.xlsx`;
+  a.download=`${mergedData?'合併':''}點餐紀錄_${(ev?.title||'').replace(/[\\/:*?"<>|]/g,'').slice(0,40)}_${new Date().toLocaleDateString('zh-TW').replace(/\//g,'-')}.xlsx`;
   document.body.appendChild(a);
   a.click();
   setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);
